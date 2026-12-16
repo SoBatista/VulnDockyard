@@ -177,6 +177,110 @@ def test_root_executable_rejects_user_writable_candidate(tmp_path: Path) -> None
         privilege._root_executable((helper,))
 
 
+def _trusted_helper(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, content: bytes = b"#!/bin/sh\n"
+) -> Path:
+    """A helper file whose ownership/mode checks are mocked as root-owned and safe."""
+    helper = tmp_path / "helper"
+    helper.write_bytes(content)
+    helper.chmod(0o755)
+    monkeypatch.setattr(privilege, "_safe_root_metadata", lambda info, *, executable: True)
+    return helper
+
+
+def test_root_executable_accepts_matching_digest(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    helper = _trusted_helper(monkeypatch, tmp_path)
+    digest = hashlib.sha256(helper.read_bytes()).hexdigest()
+    assert privilege._root_executable((helper,), checksum=digest) == helper
+
+
+def test_root_executable_rejects_digest_mismatch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    helper = _trusted_helper(monkeypatch, tmp_path)
+    wrong = hashlib.sha256(b"something else").hexdigest()
+    with pytest.raises(PreflightError, match="checksum does not match"):
+        privilege._root_executable((helper,), checksum=wrong)
+
+
+def test_root_executable_rejects_helper_over_size_bound(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    content = b"#" * 65_537
+    helper = _trusted_helper(monkeypatch, tmp_path, content)
+    digest = hashlib.sha256(content).hexdigest()
+    with pytest.raises(PreflightError, match="size bound"):
+        privilege._root_executable((helper,), checksum=digest)
+
+
+def test_root_executable_accepts_helper_at_size_bound(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    content = b"#" * 65_536
+    helper = _trusted_helper(monkeypatch, tmp_path, content)
+    digest = hashlib.sha256(content).hexdigest()
+    assert privilege._root_executable((helper,), checksum=digest) == helper
+
+
+def test_root_executable_rejects_helper_swapped_between_check_and_open(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The code lstat()s the path, then opens it with O_NOFOLLOW and compares the
+    # opened descriptor's (st_dev, st_ino) with the lstat result. A file replaced
+    # in that window (even by one with the right content) must be refused.
+    content = b"#!/bin/sh\n"
+    helper = _trusted_helper(monkeypatch, tmp_path, content)
+    digest = hashlib.sha256(content).hexdigest()
+    impostor = tmp_path / "impostor"
+    impostor.write_bytes(content)
+    impostor.chmod(0o755)
+    real_open = os.open
+
+    def swapping_open(path: str | os.PathLike[str], flags: int, *args: int) -> int:
+        if Path(path) == helper:
+            impostor.replace(helper)
+        return real_open(path, flags, *args)
+
+    monkeypatch.setattr(os, "open", swapping_open)
+    with pytest.raises(PreflightError, match="changed during validation"):
+        privilege._root_executable((helper,), checksum=digest)
+
+
+def test_root_executable_refuses_symlink_swapped_in_before_open(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # O_NOFOLLOW means a symlink planted after the lstat cannot be opened at all.
+    helper = _trusted_helper(monkeypatch, tmp_path)
+    target = tmp_path / "target"
+    target.write_bytes(helper.read_bytes())
+    real_open = os.open
+
+    def symlinking_open(path: str | os.PathLike[str], flags: int, *args: int) -> int:
+        if Path(path) == helper:
+            helper.unlink()
+            helper.symlink_to(target)
+        return real_open(path, flags, *args)
+
+    monkeypatch.setattr(os, "open", symlinking_open)
+    with pytest.raises(OSError):
+        privilege._root_executable((helper,))
+
+
+def test_root_executable_reports_missing_helper_clearly(tmp_path: Path) -> None:
+    missing = (tmp_path / "nope-1", tmp_path / "nope-2")
+    with pytest.raises(PreflightError, match="helper is not installed"):
+        privilege._root_executable(missing, checksum=privilege.HELPER_SHA256)
+
+
+def test_root_executable_skips_missing_candidate_and_uses_next(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    helper = _trusted_helper(monkeypatch, tmp_path)
+    assert privilege._root_executable((tmp_path / "absent", helper)) == helper
+
+
 def test_invoke_uses_only_validated_helper_and_system_sudo(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
