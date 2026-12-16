@@ -266,8 +266,8 @@ def test_root_executable_refuses_symlink_swapped_in_before_open(
 
     monkeypatch.setattr(os, "open", symlinking_open)
     with pytest.raises(OSError) as excinfo:
-    assert excinfo.value.errno == errno.ELOOP
         privilege._root_executable((helper,))
+    assert excinfo.value.errno == errno.ELOOP
 
 
 def test_root_executable_reports_missing_helper_clearly(tmp_path: Path) -> None:
