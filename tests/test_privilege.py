@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import runpy
@@ -264,7 +265,8 @@ def test_root_executable_refuses_symlink_swapped_in_before_open(
         return real_open(path, flags, *args)
 
     monkeypatch.setattr(os, "open", symlinking_open)
-    with pytest.raises(OSError):
+    with pytest.raises(OSError) as excinfo:
+    assert excinfo.value.errno == errno.ELOOP
         privilege._root_executable((helper,))
 
 
